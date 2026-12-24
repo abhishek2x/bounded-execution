@@ -1,6 +1,6 @@
-from concurrent.futures import Executor, Future
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from queue import Queue
-from threading import Barrier, Condition, Event, Thread
+from threading import Barrier, Condition, Event, Thread, get_ident
 from typing import Any
 from unittest.mock import Mock
 
@@ -60,63 +60,59 @@ def test_submit_waits_until_in_flight_capacity_is_released() -> None:
 def test_concurrent_producers_share_the_backend_capacity_limit() -> None:
     producer_count = 10
     max_in_flight = 3
-    task_started = Event()
-    release_tasks = Event()
     start_barrier = Barrier(producer_count + 1)
-    state_changed = Condition()
-    attempts_started = 0
-    submitted_futures: list[Future[int]] = []
+    producers_waiting = Event()
+    waiting_producers: set[int] = set()
+    accepted: Queue[Future[int]] = Queue()
+    submitted: list[Future[int]] = []
+    peak_in_flight = 0
+    is_open = True
 
-    with ExecutionEngine(
-        thread_config={"max_workers": 1, "max_in_flight": max_in_flight}
-    ) as engine:
+    class AdmissionCondition(Condition):
+        def wait(self, timeout: float | None = None) -> bool:
+            waiting_producers.add(get_ident())
+            if len(waiting_producers) == producer_count - max_in_flight:
+                producers_waiting.set()
+            return super().wait(timeout)
 
-        def produce() -> None:
-            nonlocal attempts_started
-            start_barrier.wait(timeout=5)
-            with state_changed:
-                attempts_started += 1
-                state_changed.notify_all()
-            future = engine.submit(
-                wait_for_release, task_started, release_tasks, backend="thread"
-            )
-            with state_changed:
-                submitted_futures.append(future)
-                state_changed.notify_all()
+    condition = AdmissionCondition()
+    admission = AdmissionController(
+        max_in_flight=max_in_flight, condition=condition, is_open=lambda: is_open
+    )
 
-        producers = [Thread(target=produce) for _ in range(producer_count)]
-        for producer in producers:
-            producer.start()
+    def accept_task(*_args: Any) -> Future[int]:
+        nonlocal peak_in_flight
+        future: Future[int] = Future()
+        submitted.append(future)
+        peak_in_flight = max(peak_in_flight, sum(not task.done() for task in submitted))
+        accepted.put(future)
+        return future
 
+    executor = Mock(spec=Executor)
+    executor.submit.side_effect = accept_task
+
+    def produce() -> Future[int]:
+        start_barrier.wait(timeout=5)
+        return admission.submit(executor, add, 20, 22)
+
+    with ThreadPoolExecutor(max_workers=producer_count) as producers:
+        attempts = [producers.submit(produce) for _ in range(producer_count)]
         try:
             start_barrier.wait(timeout=5)
-            with state_changed:
-                assert state_changed.wait_for(
-                    lambda: attempts_started == producer_count,
-                    timeout=5,
-                )
-                assert state_changed.wait_for(
-                    lambda: len(submitted_futures) == max_in_flight,
-                    timeout=5,
-                )
-                assert not state_changed.wait_for(
-                    lambda: len(submitted_futures) > max_in_flight,
-                    timeout=0.1,
-                )
-            assert task_started.wait(timeout=5)
+            assert producers_waiting.wait(timeout=5)
+            assert accepted.qsize() == max_in_flight
+
+            for _ in attempts:
+                accepted.get(timeout=5).set_result(42)
+
+            assert [
+                attempt.result(timeout=5).result(timeout=5) for attempt in attempts
+            ] == [42] * producer_count
+            assert peak_in_flight == max_in_flight
         finally:
-            release_tasks.set()
-
-        with state_changed:
-            assert state_changed.wait_for(
-                lambda: len(submitted_futures) == producer_count,
-                timeout=5,
-            )
-
-        for producer in producers:
-            producer.join(timeout=5)
-            assert not producer.is_alive()
-        assert all(future.result(timeout=5) == 42 for future in submitted_futures)
+            with condition:
+                is_open = False
+                condition.notify_all()
 
 
 def test_task_failure_releases_in_flight_capacity() -> None:
